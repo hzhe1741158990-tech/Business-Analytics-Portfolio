@@ -1,0 +1,364 @@
+---
+title: "ECOS3904 final project"
+author: "Leo"
+date: "2025-10-28"
+output: html_document
+---
+```{r}
+Sys.setlocale("LC_ALL","English")
+#system language
+
+library(readxl) #load excel data
+library(ggplot2) #for plotting
+library(fpp3) #for most of the modeling https://otexts.com/fpp3/
+library(tseries) #for adf test
+library(forecast) #for dm test
+library(strucchange) #for qlr test
+
+```
+
+```{r}
+data <- read_excel("DMC2_Dataset.xlsx")
+colnames(data) <- c("Date","RIP","IR","CPI","DMC2")
+#we note real industry production as RIP
+#we note real interest rate as IR
+#we note DMC2 sales as DMC2
+```
+
+
+```{r}
+
+df<-data|>
+  mutate(Date=yearmonth(Date))|>
+  as_tsibble(index=Date)
+#we transfer the data into tsibble to use fable latter
+#fable can automatically transfer data back to orginal form
+#for example it will transfer log(y)'s forecast into y's
+
+
+df|>
+  autoplot(RIP) +
+  autolayer(df,IR,color="green")+
+  autolayer(df,CPI,color="blue")+
+  autolayer(df,DMC2,color="red")
+
+#we might need a log transformation for RIP,CPI and DMC2 as the level change over time
+#and also the variance is not homogeneous,hence log transformation will be a better choice
+#taking log scale the level down and stabilize the variance of data.
+```
+
+testing of stationary before and after transforming data
+
+1. DMC2
+```{r}
+df |>
+  mutate(log_DMC = log(DMC2)) |>
+  autoplot(log_DMC)
+  
+adf.test(log(data$DMC2))
+#Can not reject H0, there is a unitroot, it is not stationary
+#we need to take the difference once and test again
+
+df |>
+  mutate(g_DMC = difference(log(DMC2))) |>
+  autoplot(g_DMC)
+
+adf.test(diff(log(data$DMC2)))
+
+```
+2. RIP
+```{r}
+df |>
+  mutate(log_RIP = log(RIP)) |>
+  autoplot(log_RIP)
+  
+adf.test(log(data$RIP))
+#Can not reject H0, there is a unitroot
+
+df |>
+  mutate(g_RIP = difference(log(RIP))) |>
+  autoplot(g_RIP)
+
+adf.test(diff(log(data$RIP)))
+```
+CPI
+```{r}
+df |>
+  mutate(log_CPI = log(CPI)) |>
+  autoplot(log_CPI)
+  
+adf.test(log(data$CPI))
+#Can not reject H0, there is a unitroot
+
+df |>
+  mutate(g_CPI = difference(log(CPI))) |>
+  autoplot(g_CPI)
+
+adf.test(diff(log(data$CPI)))
+```
+IR
+```{r}
+df |>
+  autoplot(IR)
+  
+adf.test((data$IR))
+#Can not reject H0, there is a unitroot
+
+df |>
+  mutate(d_IR = difference(IR)) |>
+  autoplot(d_IR)
+
+adf.test(diff(data$IR))
+
+```
+I divide the data into train set of 415 and test set of 84
+```{r}
+df<-df|>
+  mutate(g_DMC = difference(log(DMC2))) |>
+  mutate(g_RIP = difference(log(RIP))) |>
+  mutate(d_IR=difference(IR))|>
+  mutate(g_CPI = difference(log(CPI)))
+
+df<-na.omit(df)
+  
+
+train<-df|>
+  filter(Date<=yearmonth("2017-12"))
+
+test<-df|>
+  filter(Date>yearmonth("2017-12"))
+
+train|>
+  autoplot(DMC2) +
+  autolayer(test,color="red")
+```
+
+
+0.basic regression with linear trend
+```{r}
+reg<-train|>
+  model(TSLM(DMC2~IR+RIP+CPI+trend()))
+
+report(reg)
+#as linear regression does not require stationary,hence we use orginal data which are all I(1)
+#the R square is high and this might indicate spuriuous regression
+#most of the parameters except Interest rate's parameter are sgnificance,this is another sign of
+#spuriuous regression
+#we will use the ACF to see if residuals are serially correlated or not
+
+
+reg|>
+  gg_tsresiduals()
+#the ACF of reisual indicate that there is serially correlated residual
+# the model is wrong in from.
+
+reg|>
+  augment()|>
+  features(.resid, ljung_box)
+#The LB test also indicate residual appears to be significance serially correlated
+#those residual diagnostic indicate the model is not a good fit.
+
+fc0 <- reg |> 
+  forecast(new_data = test)
+
+e0<-log(test$DMC2)-log(fc0$.mean)
+RMSE0<-mean(e0^2)
+
+```
+
+1.ARIMA(4,1,0) with log(DMC2) transformation
+(aka AR4 of g_DMC2)
+```{r}
+train|>
+  gg_tsdisplay(g_DMC,plot_type='partial')
+
+arima410<-train|>
+  model(arima410 = ARIMA(log(DMC2) ~ 1+pdq(4,1,0))) 
+
+report(arima410)
+
+arima410|>
+  gg_tsresiduals()
+#the ACF of residual looks good (no ACF pattern)
+
+arima410|>
+  augment()|>
+  features(.resid, ljung_box)
+
+#residuals plot and lb test (can not reject H0, no serial correlation) indicate this is a good fit
+
+fc1<-arima410|>
+  forecast(h=84)
+
+e1<-log(test$DMC2)-log(fc1$.mean)
+RMSE1<-mean(e1^2)
+```
+
+2. trend model with dynamic residuals with log(DMC2) as dependent variable
+
+```{r}
+arimax2<-train |>
+  model(ARIMA(log(DMC2) ~ 1+IR+RIP+CPI+pdq(4,1,0)))
+
+report(arimax2)
+
+arimax2|>
+  gg_tsresiduals()
+
+arimax2|>
+  augment()|>
+  features(.resid, ljung_box)
+
+fc2<- arimax2 |> 
+  forecast(new_data = test)
+
+e2<-log(test$DMC2)-log(fc2$.mean)
+RMSE2<-mean(e2^2)
+```
+
+3 some note: CCF and ARDL
+```{r}
+ccf(df$g_DMC,df$g_RIP)
+ccf(df$g_DMC,df$d_IR)
+ccf(df$g_DMC,df$g_CPI)
+#base on the CCF it is not likly there is any lead lag relationships，except the
+#lag of g_RIP
+```
+
+3. We will try ARDL model， with AR lag 4 as indicated by g_DMC's ACF and PACF
+plot
+```{r}
+ardl<-train|>
+  model(ARIMA(g_DMC~pdq(4,0,0)+d_IR+g_RIP+g_CPI+lag(g_RIP)))
+
+report(ardl)
+
+ardl|>
+  gg_tsresiduals()
+
+ardl|>
+  augment()|>
+  features(.resid, ljung_box)
+#good job
+
+
+fc3<-ardl|>
+  forecast(new_data = test)
+
+#a transformation here is needed
+# Assuming last known DMC in train
+last_DMC <- tail(train$DMC2, 1)
+
+# Forecasted log differences
+gDMC_fc <- fc3$.mean  # or whatever column contains the forecast
+
+# Convert to DMC level
+DMC_fc <- numeric(length(gDMC_fc))
+DMC_fc[1] <- last_DMC * exp(gDMC_fc[1])
+for(i in 2:length(gDMC_fc)){
+  DMC_fc[i] <- DMC_fc[i-1] * exp(gDMC_fc[i])
+}
+
+# Optionally attach dates
+fc_DMC <- data.frame(date = fc3$Date, DMC = DMC_fc)
+#AI 使用
+
+e3<-log(test$DMC2)-log(fc_DMC$DMC)
+RMSE3<-mean(e3^2)
+
+```
+
+4. Also we can try VAR model
+```{r}
+var <- train |>
+  model(VAR(vars(g_DMC,d_IR,g_RIP,g_CPI)))
+
+report(var)
+
+var |>
+  augment() |>
+  ACF(.innov) |>
+  autoplot()
+
+fc4<-var |>
+  forecast(h=84) 
+
+# Forecasted log differences
+gDMC_fc <- fc4$.mean[,1]  # or whatever column contains the forecast
+
+# Convert to DMC level
+DMC_fc <- numeric(length(gDMC_fc))
+DMC_fc[1] <- last_DMC * exp(gDMC_fc[1])
+for(i in 2:length(gDMC_fc)){
+  DMC_fc[i] <- DMC_fc[i-1] * exp(gDMC_fc[i])
+}
+
+# Optionally attach dates
+fc_DMC <- data.frame(date = fc4$Date, DMC = DMC_fc)
+
+e4<-log(test$DMC2)-log(fc_DMC$DMC)
+RMSE4<-mean(e4^2)
+```
+
+now we will test if the Model 3,ARDL is significantly better than others
+```{r}
+dm.test(e3^2,e0^2)
+dm.test(e3^2,e1^2)
+dm.test(e3^2,e2^2)
+dm.test(e3^2,e4^2)
+
+#non of the model is nested in others, hence I use dm.test
+#all of the loss difference of model3 loss - model x loss smaller than 0
+#and significance, hence model3 is significantly better
+```
+the best model is ARDL(4,1),we will have a fit with all data avaliable and see the
+granger causality test
+
+```{r}
+library(ARDL)
+library(car)
+
+ardl_model <- ardl(g_DMC ~ d_IR + g_RIP + g_CPI, data = df, order = c(4, 0, 1, 0))
+summary(ardl_model)
+
+
+#granger test
+linearHypothesis(ardl_model, c("d_IR = 0"))
+#change in Interest rate does not granger cause growth in DMC sales
+```
+now we will use the andrew quandt method to
+test the staibility of the model
+
+```{r}
+library(strucchange)
+
+df_lagged <- df %>%
+  mutate(
+    g_DMC_lag1 = lag(g_DMC, 1),
+    g_DMC_lag2 = lag(g_DMC, 2),
+    g_DMC_lag3 = lag(g_DMC, 3),
+    g_DMC_lag4 = lag(g_DMC, 4),
+    g_RIP_lag1 = lag(g_RIP, 1)
+  ) %>%
+  na.omit()
+
+fs <- Fstats(
+  g_DMC ~ g_DMC_lag1 + g_DMC_lag2 + g_DMC_lag3 + g_DMC_lag4 +
+    d_IR + g_RIP + g_RIP_lag1 + g_CPI,
+  data = df_lagged,
+  from = 0.15,
+  to = 0.85
+)
+
+max(fs$Fstats)
+
+fs$breakpoint
+
+plot(fs)
+lines(breakpoints(fs))
+
+df_lagged$Date[328]
+
+```
+
+
